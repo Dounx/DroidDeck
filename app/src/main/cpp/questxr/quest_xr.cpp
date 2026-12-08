@@ -166,7 +166,7 @@ private:
     XrSystemId system_ = XR_NULL_SYSTEM_ID;
     XrSpace world_ = XR_NULL_HANDLE, view_ = XR_NULL_HANDLE;
     XrActionSet actions_ = XR_NULL_HANDLE;
-    XrAction grip_ = XR_NULL_HANDLE, trigger_ = XR_NULL_HANDLE, vibration_ = XR_NULL_HANDLE;
+    XrAction grip_ = XR_NULL_HANDLE, aim_ = XR_NULL_HANDLE, trigger_ = XR_NULL_HANDLE, vibration_ = XR_NULL_HANDLE;
     XrAction squeeze_ = XR_NULL_HANDLE, stick_ = XR_NULL_HANDLE, stickClick_ = XR_NULL_HANDLE;
     XrAction primary_ = XR_NULL_HANDLE, secondary_ = XR_NULL_HANDLE, menu_ = XR_NULL_HANDLE;
     XrAction triggerTouch_ = XR_NULL_HANDLE, stickTouch_ = XR_NULL_HANDLE, primaryTouch_ = XR_NULL_HANDLE;
@@ -174,6 +174,16 @@ private:
     PFN_xrCreateSwapchainAndroidSurfaceKHR createSurfaceSwapchain_ = nullptr;
     bool surfaceSupported_ = false;
     bool imageLayoutSupported_ = false;
+    bool flipSurfaceLayers_ = true;
+    bool bdControllerSupported_ = false;
+    bool bdUltraControllerSupported_ = false;
+    bool handInteractionSupported_ = false;
+    bool handTrackingSupported_ = false;
+    bool handTrackingAimSupported_ = false;
+    PFN_xrCreateHandTrackerEXT createHandTracker_ = nullptr;
+    PFN_xrDestroyHandTrackerEXT destroyHandTracker_ = nullptr;
+    PFN_xrLocateHandJointsEXT locateHandJoints_ = nullptr;
+    XrHandTrackerEXT handTrackers_[2]{XR_NULL_HANDLE, XR_NULL_HANDLE};
     pthread_t xrThread_{};
     SurfaceLayer layers_[DROIDDECK_XR_HOST_LAYERS];
     DroidDeckXrHostState hostState_{};
@@ -192,9 +202,16 @@ private:
     bool performanceSupported_ = false;
     XrPath hands_[2]{};
     XrSpace handSpaces_[2]{};
+    XrSpace aimSpaces_[2]{};
     XrSpaceLocation head_{XR_TYPE_SPACE_LOCATION};
     XrSpaceLocation handLocations_[2]{{XR_TYPE_SPACE_LOCATION}, {XR_TYPE_SPACE_LOCATION}};
+    XrSpaceLocation aimLocations_[2]{{XR_TYPE_SPACE_LOCATION}, {XR_TYPE_SPACE_LOCATION}};
     bool handActive_[2]{};
+    bool handInteractionActive_[2]{};
+    bool handBare_[2]{};
+    int64_t bareMenuHoldStartNs_ = 0;
+    int64_t bareMenuPulseUntilNs_ = 0;
+    bool bareMenuFired_ = false;
     bool running_ = false, exit_ = false, quitRequested_ = false;
     bool guestAttached_ = false, verifyPixels_ = false;
     XrFrameReceiver receiver_;
@@ -352,9 +369,21 @@ private:
                 surfaceSupported_ = true;
             if (!std::strcmp(extension.extensionName, XR_FB_COMPOSITION_LAYER_IMAGE_LAYOUT_EXTENSION_NAME))
                 imageLayoutSupported_ = true;
+            if (!std::strcmp(extension.extensionName, "XR_BD_controller_interaction"))
+                bdControllerSupported_ = true;
+            if (!std::strcmp(extension.extensionName, "XR_BD_ultra_controller_interaction"))
+                bdUltraControllerSupported_ = true;
+            if (!std::strcmp(extension.extensionName, "XR_EXT_hand_interaction"))
+                handInteractionSupported_ = true;
+            if (!std::strcmp(extension.extensionName, XR_EXT_HAND_TRACKING_EXTENSION_NAME))
+                handTrackingSupported_ = true;
+            if (!std::strcmp(extension.extensionName, XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME))
+                handTrackingAimSupported_ = true;
         }
-        __android_log_print(ANDROID_LOG_INFO, "DroidDeckXR", "surface swapchain available=%d image layout=%d",
-            surfaceSupported_, imageLayoutSupported_);
+        __android_log_print(ANDROID_LOG_INFO, "DroidDeckXR",
+            "surface swapchain available=%d image layout=%d bd_controller=%d bd_ultra=%d hand_interaction=%d hand_tracking=%d hand_aim=%d",
+            surfaceSupported_, imageLayoutSupported_, bdControllerSupported_, bdUltraControllerSupported_,
+            handInteractionSupported_, handTrackingSupported_, handTrackingAimSupported_);
         // A surface swapchain's image arrives upside down, and a quad's back face is not drawn, so
         // panels need the layout flag to flip it.
         surfaceSupported_ = surfaceSupported_ && imageLayoutSupported_;
@@ -363,6 +392,11 @@ private:
         if (performanceSupported_) enabled.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
         if (surfaceSupported_) enabled.push_back(XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME);
         if (surfaceSupported_) enabled.push_back(XR_FB_COMPOSITION_LAYER_IMAGE_LAYOUT_EXTENSION_NAME);
+        if (bdControllerSupported_) enabled.push_back("XR_BD_controller_interaction");
+        if (bdUltraControllerSupported_) enabled.push_back("XR_BD_ultra_controller_interaction");
+        if (handInteractionSupported_) enabled.push_back("XR_EXT_hand_interaction");
+        if (handTrackingSupported_) enabled.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+        if (handTrackingSupported_ && handTrackingAimSupported_) enabled.push_back(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME);
         XrInstanceCreateInfoAndroidKHR androidInfo{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
         androidInfo.applicationVM = app_->activity->vm;
         androidInfo.applicationActivity = app_->activity->clazz;
@@ -374,6 +408,18 @@ private:
         create.enabledExtensionCount = enabled.size();
         create.enabledExtensionNames = enabled.data();
         check(xrCreateInstance(&create, &instance_), "xrCreateInstance");
+        bool picoRuntime = bdControllerSupported_ || bdUltraControllerSupported_;
+        XrInstanceProperties instanceProps{XR_TYPE_INSTANCE_PROPERTIES};
+        if (XR_SUCCEEDED(xrGetInstanceProperties(instance_, &instanceProps))) {
+            __android_log_print(ANDROID_LOG_INFO, "DroidDeckXR", "OpenXR runtime: %s", instanceProps.runtimeName);
+            std::string lower(instanceProps.runtimeName);
+            for (char &ch : lower) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + ('a' - 'A'));
+            if (lower.find("pico") != std::string::npos || lower.find("bytedance") != std::string::npos)
+                picoRuntime = true;
+        }
+        // PICO's Android Surface swapchains already orient top-row-first; chaining FB vertical flip
+        // inverts DroidDeck's floating XR menu.
+        flipSurfaceLayers_ = !picoRuntime;
         if (performanceSupported_) {
             XrResult result = xrGetInstanceProcAddr(instance_, "xrPerfSettingsSetPerformanceLevelEXT",
                 reinterpret_cast<PFN_xrVoidFunction *>(&setPerformance_));
@@ -386,6 +432,20 @@ private:
         }
         if (timespecSupported_) check(xrGetInstanceProcAddr(instance_, "xrConvertTimeToTimespecTimeKHR",
             reinterpret_cast<PFN_xrVoidFunction *>(&convertTime_)), "time conversion entrypoint");
+        if (handTrackingSupported_) {
+            if (XR_FAILED(xrGetInstanceProcAddr(instance_, "xrCreateHandTrackerEXT",
+                    reinterpret_cast<PFN_xrVoidFunction *>(&createHandTracker_)))
+                || XR_FAILED(xrGetInstanceProcAddr(instance_, "xrDestroyHandTrackerEXT",
+                    reinterpret_cast<PFN_xrVoidFunction *>(&destroyHandTracker_)))
+                || XR_FAILED(xrGetInstanceProcAddr(instance_, "xrLocateHandJointsEXT",
+                    reinterpret_cast<PFN_xrVoidFunction *>(&locateHandJoints_)))) {
+                createHandTracker_ = nullptr;
+                destroyHandTracker_ = nullptr;
+                locateHandJoints_ = nullptr;
+                handTrackingSupported_ = false;
+                handTrackingAimSupported_ = false;
+            }
+        }
         XrSystemGetInfo systemInfo{XR_TYPE_SYSTEM_GET_INFO};
         systemInfo.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
         check(xrGetSystem(instance_, &systemInfo, &system_), "xrGetSystem");
@@ -428,6 +488,7 @@ private:
         reference.poseInReferenceSpace.position.y = 0;
         check(xrCreateReferenceSpace(session_, &reference, &view_), "view space");
         initializeActions();
+        initializeHandTrackers();
         initializeImages();
         initializeGraphics();
         initializeTracking();
@@ -462,6 +523,7 @@ private:
             check(xrCreateAction(actions_, &info, handle), "create action");
         };
         action("grip_pose", XR_ACTION_TYPE_POSE_INPUT, &grip_);
+        action("aim_pose", XR_ACTION_TYPE_POSE_INPUT, &aim_);
         action("trigger", XR_ACTION_TYPE_FLOAT_INPUT, &trigger_);
         action("squeeze", XR_ACTION_TYPE_FLOAT_INPUT, &squeeze_);
         action("stick", XR_ACTION_TYPE_VECTOR2F_INPUT, &stick_);
@@ -475,28 +537,75 @@ private:
         action("secondary_touch", XR_ACTION_TYPE_BOOLEAN_INPUT, &secondaryTouch_);
         action("thumbrest_touch", XR_ACTION_TYPE_BOOLEAN_INPUT, &thumbrestTouch_);
         action("vibration", XR_ACTION_TYPE_VIBRATION_OUTPUT, &vibration_);
-        std::vector<XrActionSuggestedBinding> bindings;
-        for (const char *hand : {"left", "right"}) {
-            std::string root = std::string("/user/hand/") + hand;
-            bindings.push_back({grip_, path((root + "/input/grip/pose").c_str())});
-            bindings.push_back({trigger_, path((root + "/input/trigger/value").c_str())});
-            bindings.push_back({triggerTouch_, path((root + "/input/trigger/touch").c_str())});
-            bindings.push_back({squeeze_, path((root + "/input/squeeze/value").c_str())});
-            bindings.push_back({stick_, path((root + "/input/thumbstick").c_str())});
-            bindings.push_back({stickClick_, path((root + "/input/thumbstick/click").c_str())});
-            bindings.push_back({stickTouch_, path((root + "/input/thumbstick/touch").c_str())});
-            bindings.push_back({thumbrestTouch_, path((root + "/input/thumbrest/touch").c_str())});
-            bindings.push_back({primary_, path((root + (std::strcmp(hand, "left") == 0 ? "/input/x/click" : "/input/a/click")).c_str())});
-            bindings.push_back({secondary_, path((root + (std::strcmp(hand, "left") == 0 ? "/input/y/click" : "/input/b/click")).c_str())});
-            bindings.push_back({primaryTouch_, path((root + (std::strcmp(hand, "left") == 0 ? "/input/x/touch" : "/input/a/touch")).c_str())});
-            bindings.push_back({secondaryTouch_, path((root + (std::strcmp(hand, "left") == 0 ? "/input/y/touch" : "/input/b/touch")).c_str())});
-            bindings.push_back({vibration_, path((root + "/output/haptic").c_str())});
+        auto makeTouchBindings = [&](bool includeThumbrest) {
+            std::vector<XrActionSuggestedBinding> bindings;
+            for (const char *hand : {"left", "right"}) {
+                std::string root = std::string("/user/hand/") + hand;
+                bindings.push_back({grip_, path((root + "/input/grip/pose").c_str())});
+                bindings.push_back({aim_, path((root + "/input/aim/pose").c_str())});
+                bindings.push_back({trigger_, path((root + "/input/trigger/value").c_str())});
+                bindings.push_back({triggerTouch_, path((root + "/input/trigger/touch").c_str())});
+                bindings.push_back({squeeze_, path((root + "/input/squeeze/value").c_str())});
+                bindings.push_back({stick_, path((root + "/input/thumbstick").c_str())});
+                bindings.push_back({stickClick_, path((root + "/input/thumbstick/click").c_str())});
+                bindings.push_back({stickTouch_, path((root + "/input/thumbstick/touch").c_str())});
+                if (includeThumbrest) bindings.push_back({thumbrestTouch_, path((root + "/input/thumbrest/touch").c_str())});
+                bindings.push_back({primary_, path((root + (std::strcmp(hand, "left") == 0 ? "/input/x/click" : "/input/a/click")).c_str())});
+                bindings.push_back({secondary_, path((root + (std::strcmp(hand, "left") == 0 ? "/input/y/click" : "/input/b/click")).c_str())});
+                bindings.push_back({primaryTouch_, path((root + (std::strcmp(hand, "left") == 0 ? "/input/x/touch" : "/input/a/touch")).c_str())});
+                bindings.push_back({secondaryTouch_, path((root + (std::strcmp(hand, "left") == 0 ? "/input/y/touch" : "/input/b/touch")).c_str())});
+                bindings.push_back({vibration_, path((root + "/output/haptic").c_str())});
+            }
+            bindings.push_back({menu_, path("/user/hand/left/input/menu/click")});
+            return bindings;
+        };
+        auto suggest = [&](const char *profile, const std::vector<XrActionSuggestedBinding> &bindings) {
+            XrInteractionProfileSuggestedBinding suggestion{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+            suggestion.interactionProfile = path(profile);
+            suggestion.countSuggestedBindings = bindings.size();
+            suggestion.suggestedBindings = bindings.data();
+            XrResult result = xrSuggestInteractionProfileBindings(instance_, &suggestion);
+            __android_log_print(ANDROID_LOG_INFO, "DroidDeckXR", "profile %s result=%d", profile, result);
+            return XR_SUCCEEDED(result);
+        };
+        const auto fullTouch = makeTouchBindings(true);
+        const auto basicTouch = makeTouchBindings(false);
+        bool bound = suggest("/interaction_profiles/oculus/touch_controller", fullTouch);
+        if (bdControllerSupported_) {
+            if (suggest("/interaction_profiles/bytedance/pico4_controller", fullTouch)
+                || suggest("/interaction_profiles/bytedance/pico4_controller", basicTouch)) bound = true;
         }
-        bindings.push_back({menu_, path("/user/hand/left/input/menu/click")});
-        XrInteractionProfileSuggestedBinding suggestion{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
-        suggestion.interactionProfile = path("/interaction_profiles/oculus/touch_controller");
-        suggestion.countSuggestedBindings = bindings.size(); suggestion.suggestedBindings = bindings.data();
-        check(xrSuggestInteractionProfileBindings(instance_, &suggestion), "Touch bindings");
+        if (bdUltraControllerSupported_ || bdControllerSupported_) {
+            if (suggest("/interaction_profiles/bytedance/pico4s_controller", fullTouch)
+                || suggest("/interaction_profiles/bytedance/pico4s_controller", basicTouch)) bound = true;
+        }
+        if (handInteractionSupported_) {
+            auto makeHandBindings = [&](const char *pinchPath) {
+                std::vector<XrActionSuggestedBinding> handBindings;
+                for (const char *hand : {"left", "right"}) {
+                    std::string root = std::string("/user/hand/") + hand;
+                    handBindings.push_back({grip_, path((root + "/input/grip/pose").c_str())});
+                    handBindings.push_back({aim_, path((root + "/input/aim/pose").c_str())});
+                    handBindings.push_back({trigger_, path((root + pinchPath).c_str())});
+                    handBindings.push_back({squeeze_, path((root + "/input/grasp_ext/value").c_str())});
+                }
+                return handBindings;
+            };
+            if (suggest("/interaction_profiles/ext/hand_interaction_ext", makeHandBindings("/input/aim_activate_ext/value"))
+                || suggest("/interaction_profiles/ext/hand_interaction_ext", makeHandBindings("/input/pinch_ext/value")))
+                bound = true;
+        }
+        if (!bound) {
+            std::vector<XrActionSuggestedBinding> simple;
+            for (const char *hand : {"left", "right"}) {
+                std::string root = std::string("/user/hand/") + hand;
+                simple.push_back({grip_, path((root + "/input/grip/pose").c_str())});
+                simple.push_back({vibration_, path((root + "/output/haptic").c_str())});
+            }
+            simple.push_back({menu_, path("/user/hand/left/input/menu/click")});
+            if (!suggest("/interaction_profiles/khr/simple_controller", simple))
+                throw std::runtime_error("No supported OpenXR controller profile");
+        }
         XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
         attach.countActionSets = 1; attach.actionSets = &actions_;
         check(xrAttachSessionActionSets(session_, &attach), "attach actions");
@@ -504,7 +613,179 @@ private:
             XrActionSpaceCreateInfo space{XR_TYPE_ACTION_SPACE_CREATE_INFO};
             space.action = grip_; space.subactionPath = hands_[hand]; space.poseInActionSpace.orientation.w = 1;
             check(xrCreateActionSpace(session_, &space, &handSpaces_[hand]), "controller space");
+            space.action = aim_;
+            check(xrCreateActionSpace(session_, &space, &aimSpaces_[hand]), "aim space");
         }
+    }
+
+    void initializeHandTrackers() {
+        if (!handTrackingSupported_ || !createHandTracker_ || !locateHandJoints_) return;
+        XrSystemHandTrackingPropertiesEXT handProps{XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT};
+        XrSystemProperties sysProps{XR_TYPE_SYSTEM_PROPERTIES};
+        sysProps.next = &handProps;
+        if (XR_FAILED(xrGetSystemProperties(instance_, system_, &sysProps)) || !handProps.supportsHandTracking) {
+            __android_log_print(ANDROID_LOG_INFO, "DroidDeckXR", "hand tracking not supported by system");
+            return;
+        }
+        const XrHandEXT xrHands[2] = {XR_HAND_LEFT_EXT, XR_HAND_RIGHT_EXT};
+        for (int hand = 0; hand < 2; hand++) {
+            XrHandTrackerCreateInfoEXT info{XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
+            info.hand = xrHands[hand];
+            info.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+            XrResult result = createHandTracker_(session_, &info, &handTrackers_[hand]);
+            if (XR_FAILED(result)) handTrackers_[hand] = XR_NULL_HANDLE;
+            __android_log_print(ANDROID_LOG_INFO, "DroidDeckXR", "hand tracker %d result=%d", hand, result);
+        }
+    }
+
+    static XrQuaternionf quatFromBasis(const XrVec3 &x, const XrVec3 &y, const XrVec3 &z) {
+        const float m00 = x.x, m01 = y.x, m02 = z.x;
+        const float m10 = x.y, m11 = y.y, m12 = z.y;
+        const float m20 = x.z, m21 = y.z, m22 = z.z;
+        const float trace = m00 + m11 + m22;
+        XrQuaternionf q{};
+        if (trace > 0.f) {
+            const float s = std::sqrt(trace + 1.f) * 2.f;
+            q.w = 0.25f * s;
+            q.x = (m21 - m12) / s;
+            q.y = (m02 - m20) / s;
+            q.z = (m10 - m01) / s;
+        } else if (m00 > m11 && m00 > m22) {
+            const float s = std::sqrt(1.f + m00 - m11 - m22) * 2.f;
+            q.w = (m21 - m12) / s;
+            q.x = 0.25f * s;
+            q.y = (m01 + m10) / s;
+            q.z = (m02 + m20) / s;
+        } else if (m11 > m22) {
+            const float s = std::sqrt(1.f + m11 - m00 - m22) * 2.f;
+            q.w = (m02 - m20) / s;
+            q.x = (m01 + m10) / s;
+            q.y = 0.25f * s;
+            q.z = (m12 + m21) / s;
+        } else {
+            const float s = std::sqrt(1.f + m22 - m00 - m11) * 2.f;
+            q.w = (m10 - m01) / s;
+            q.x = (m02 + m20) / s;
+            q.y = (m12 + m21) / s;
+            q.z = 0.25f * s;
+        }
+        const float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+        if (n > 1e-6f) { q.x /= n; q.y /= n; q.z /= n; q.w /= n; }
+        else q = {0.f, 0.f, 0.f, 1.f};
+        return q;
+    }
+
+    static bool jointHandPose(const XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT],
+                              int hand, XrSpaceLocation &out) {
+        auto posValid = [&](XrHandJointEXT j) {
+            return (joints[j].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
+        };
+        if (!posValid(XR_HAND_JOINT_PALM_EXT) || !posValid(XR_HAND_JOINT_WRIST_EXT)
+            || !posValid(XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT)
+            || !posValid(XR_HAND_JOINT_INDEX_PROXIMAL_EXT)
+            || !posValid(XR_HAND_JOINT_RING_PROXIMAL_EXT)) return false;
+        auto vec = [&](XrHandJointEXT j) -> XrVec3 {
+            const auto &p = joints[j].pose.position;
+            return {p.x, p.y, p.z};
+        };
+        auto sub = [](const XrVec3 &a, const XrVec3 &b) -> XrVec3 { return {a.x - b.x, a.y - b.y, a.z - b.z}; };
+        auto cross = [](const XrVec3 &a, const XrVec3 &b) -> XrVec3 {
+            return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+        };
+        auto norm = [](const XrVec3 &v, XrVec3 &dst) -> bool {
+            const float len = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+            if (!(len > 1e-5f)) return false;
+            dst = {v.x / len, v.y / len, v.z / len};
+            return true;
+        };
+        // Hand basis: -z points along fingers, +y out the back of the hand, +x toward the right.
+        // Oculus Touch grip puts +Y on the thumb side and palm on +X (left) / -X (right),
+        // which is a +/-90 deg roll around Z from a flat palm-down hand frame.
+        XrVec3 z{}, side{}, y{}, x{};
+        if (!norm(sub(vec(XR_HAND_JOINT_WRIST_EXT), vec(XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT)), z)) return false;
+        const XrVec3 across = hand == 0
+            ? sub(vec(XR_HAND_JOINT_INDEX_PROXIMAL_EXT), vec(XR_HAND_JOINT_RING_PROXIMAL_EXT))
+            : sub(vec(XR_HAND_JOINT_RING_PROXIMAL_EXT), vec(XR_HAND_JOINT_INDEX_PROXIMAL_EXT));
+        if (!norm(across, side)) return false;
+        if (!norm(cross(z, side), y)) return false;
+        if (!norm(cross(y, z), x)) return false;
+        const XrVec3 cx = hand == 0 ? XrVec3{-y.x, -y.y, -y.z} : y;
+        const XrVec3 cy = hand == 0 ? x : XrVec3{-x.x, -x.y, -x.z};
+        out = {XR_TYPE_SPACE_LOCATION};
+        out.locationFlags = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT
+            | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT | XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
+        out.pose.position = joints[XR_HAND_JOINT_PALM_EXT].pose.position;
+        out.pose.orientation = quatFromBasis(cx, cy, z);
+        return true;
+    }
+
+    static float jointPinchRatio(const XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT],
+                                 XrHandJointEXT a, XrHandJointEXT b,
+                                 float startDist = 0.028f, float span = 0.012f) {
+        const auto &ja = joints[a];
+        const auto &jb = joints[b];
+        if (!(ja.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)
+            || !(jb.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)) return 0.f;
+        const float dx = ja.pose.position.x - jb.pose.position.x;
+        const float dy = ja.pose.position.y - jb.pose.position.y;
+        const float dz = ja.pose.position.z - jb.pose.position.z;
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        return std::clamp((startDist - dist) / span, 0.f, 1.f);
+    }
+
+    void locateBareHand(int hand, XrTime time, bool poseNeeded) {
+        if (!locateHandJoints_ || handTrackers_[hand] == XR_NULL_HANDLE) return;
+        XrHandJointsLocateInfoEXT locateInfo{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+        locateInfo.baseSpace = world_;
+        locateInfo.time = time;
+        XrHandJointLocationEXT jointLocations[XR_HAND_JOINT_COUNT_EXT]{};
+        XrHandJointLocationsEXT locations{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+        locations.jointCount = XR_HAND_JOINT_COUNT_EXT;
+        locations.jointLocations = jointLocations;
+        XrHandTrackingAimStateFB aimState{XR_TYPE_HAND_TRACKING_AIM_STATE_FB};
+        if (handTrackingAimSupported_) locations.next = &aimState;
+        if (XR_FAILED(locateHandJoints_(handTrackers_[hand], &locateInfo, &locations))) return;
+        const XrSpaceLocationFlags tracked = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+        if (handTrackingAimSupported_ && (aimState.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB)) {
+            if (poseNeeded) {
+                XrSpaceLocation aimLoc{XR_TYPE_SPACE_LOCATION};
+                aimLoc.locationFlags = tracked | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT | XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
+                aimLoc.pose = aimState.aimPose;
+                handLocations_[hand] = aimToSteamVrGrip(aimLoc, hand);
+                handActive_[hand] = true;
+                handBare_[hand] = true;
+            }
+            inputs_[hand].trigger = std::max(inputs_[hand].trigger, std::clamp(aimState.pinchStrengthIndex, 0.f, 1.f));
+            inputs_[hand].squeeze = std::max(inputs_[hand].squeeze, std::clamp(aimState.pinchStrengthMiddle, 0.f, 1.f));
+            if (hand == 0 && (aimState.status & XR_HAND_TRACKING_AIM_MENU_PRESSED_BIT_FB))
+                inputs_[0].buttons |= DROIDDECK_XR_MENU_CLICK;
+            return;
+        }
+        if (!locations.isActive) return;
+        // Build controller pose directly from 3D hand joints so -Z always follows the fingers
+        // regardless of runtime grip/aim conventions (PICO's grip pose tilts upward/inverted).
+        XrSpaceLocation jointPose{XR_TYPE_SPACE_LOCATION};
+        if (jointHandPose(jointLocations, hand, jointPose)) {
+            handLocations_[hand] = jointPose;
+            handActive_[hand] = true;
+            handBare_[hand] = true;
+        } else if (poseNeeded) {
+            const auto &palm = jointLocations[XR_HAND_JOINT_PALM_EXT];
+            if ((palm.locationFlags & tracked) != tracked) return;
+            XrSpaceLocation aimLoc{XR_TYPE_SPACE_LOCATION};
+            aimLoc.locationFlags = palm.locationFlags;
+            aimLoc.pose = palm.pose;
+            handLocations_[hand] = aimToSteamVrGrip(aimLoc, hand);
+            handActive_[hand] = true;
+            handBare_[hand] = true;
+        }
+        const float actTrigger = inputs_[hand].trigger;
+        const float jntPinch = jointPinchRatio(jointLocations, XR_HAND_JOINT_THUMB_TIP_EXT, XR_HAND_JOINT_INDEX_TIP_EXT, 0.028f, 0.012f);
+        const float jntGrasp = jointPinchRatio(jointLocations, XR_HAND_JOINT_THUMB_TIP_EXT, XR_HAND_JOINT_MIDDLE_TIP_EXT, 0.030f, 0.012f);
+        // PICO's aim_activate_ext rests at ~0.35-0.70 when hovering and jumps to 1.0 only on a
+        // confirmed pinch; ignore resting values and require fingertip touch or confirmed pinch.
+        inputs_[hand].trigger = actTrigger >= 0.90f ? 1.0f : jntPinch;
+        inputs_[hand].squeeze = jntGrasp;
     }
 
     void initializeImages() {
@@ -523,8 +804,25 @@ private:
         if (!format) throw std::runtime_error("sRGB swapchain unavailable");
         for (int eye = 0; eye < 2; eye++) {
             Eye &target = eyes_[eye];
-            target.width = views[eye].recommendedImageRectWidth;
-            target.height = views[eye].recommendedImageRectHeight;
+            uint32_t width = views[eye].recommendedImageRectWidth;
+            uint32_t height = views[eye].recommendedImageRectHeight;
+            constexpr uint32_t kMaxEyeDim = 1920u;
+            const uint64_t stereoBytes = uint64_t(width) * 2u * height * 4u;
+            if (width > kMaxEyeDim || height > kMaxEyeDim || stereoBytes > DROIDDECK_XR_FRAME_MAX_BYTES) {
+                double scale = 1.0;
+                if (width > kMaxEyeDim) scale = std::min(scale, double(kMaxEyeDim) / width);
+                if (height > kMaxEyeDim) scale = std::min(scale, double(kMaxEyeDim) / height);
+                if (stereoBytes > DROIDDECK_XR_FRAME_MAX_BYTES)
+                    scale = std::min(scale, std::sqrt(double(DROIDDECK_XR_FRAME_MAX_BYTES) / double(stereoBytes)));
+                width = std::max(2u, static_cast<uint32_t>(width * scale) & ~1u);
+                height = std::max(2u, static_cast<uint32_t>(height * scale) & ~1u);
+            }
+            target.width = (int)width;
+            target.height = (int)height;
+            if (eye == 0) {
+                __android_log_print(ANDROID_LOG_INFO, "DroidDeckXR", "eye swapchain %dx%d (recommended %ux%u)",
+                    target.width, target.height, views[eye].recommendedImageRectWidth, views[eye].recommendedImageRectHeight);
+            }
             XrSwapchainCreateInfo create{XR_TYPE_SWAPCHAIN_CREATE_INFO};
             create.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
             create.format = format; create.sampleCount = 1;
@@ -629,14 +927,14 @@ private:
             const auto &pulse = packet.hands[hand];
             if (pulse.id == lastPulse_[hand]) continue;
             lastPulse_[hand] = pulse.id;
-            if (state_ != XR_SESSION_STATE_FOCUSED || !handActive_[hand]
+            if (state_ != XR_SESSION_STATE_FOCUSED || !handActive_[hand] || handBare_[hand]
                 || pulse.duration_ns < 1000000 || pulse.duration_ns > 1000000000
                 || !std::isfinite(pulse.amplitude) || pulse.amplitude < 0 || pulse.amplitude > 1
                 || !std::isfinite(pulse.frequency) || pulse.frequency < 0) continue;
             XrHapticActionInfo info{XR_TYPE_HAPTIC_ACTION_INFO}; info.action = vibration_; info.subactionPath = hands_[hand];
             XrHapticVibration vibration{XR_TYPE_HAPTIC_VIBRATION};
             vibration.duration = pulse.duration_ns; vibration.amplitude = pulse.amplitude; vibration.frequency = pulse.frequency;
-            check(xrApplyHapticFeedback(session_, &info, reinterpret_cast<XrHapticBaseHeader *>(&vibration)), "guest haptics");
+            xrApplyHapticFeedback(session_, &info, reinterpret_cast<XrHapticBaseHeader *>(&vibration));
         }
     }
 
@@ -750,6 +1048,24 @@ private:
         glFlush();
     }
 
+    void logInteractionProfiles() {
+        for (int hand = 0; hand < 2; hand++) {
+            XrInteractionProfileState state{XR_TYPE_INTERACTION_PROFILE_STATE};
+            XrResult result = xrGetCurrentInteractionProfile(session_, hands_[hand], &state);
+            if (XR_FAILED(result)) {
+                __android_log_print(ANDROID_LOG_INFO, "DroidDeckXR", "hand %d active profile error=%d", hand, result);
+                continue;
+            }
+            char buffer[256] = "none";
+            if (state.interactionProfile != XR_NULL_PATH) {
+                uint32_t out = 0;
+                xrPathToString(instance_, state.interactionProfile, sizeof(buffer), &out, buffer);
+            }
+            handInteractionActive_[hand] = std::strcmp(buffer, "/interaction_profiles/ext/hand_interaction_ext") == 0;
+            __android_log_print(ANDROID_LOG_INFO, "DroidDeckXR", "hand %d active profile=%s", hand, buffer);
+        }
+    }
+
     void pollEvents() {
         XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
         XrResult result;
@@ -758,6 +1074,7 @@ private:
                 state_ = reinterpret_cast<XrEventDataSessionStateChanged *>(&event)->state;
                 __android_log_print(ANDROID_LOG_INFO, "DroidDeckXR", "session state=%d", state_);
                 attachGuest(state_ == XR_SESSION_STATE_VISIBLE || state_ == XR_SESSION_STATE_FOCUSED);
+                if (state_ == XR_SESSION_STATE_FOCUSED) logInteractionProfiles();
                 if (state_ == XR_SESSION_STATE_READY) {
                     XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO};
                     begin.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
@@ -777,7 +1094,9 @@ private:
                 } else if (state_ == XR_SESSION_STATE_EXITING || state_ == XR_SESSION_STATE_LOSS_PENDING) exit_ = true;
                 health();
             } else if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) exit_ = true;
-            else if (event.type == XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT) {
+            else if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
+                logInteractionProfiles();
+            } else if (event.type == XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT) {
                 const auto &performance = *reinterpret_cast<XrEventDataPerfSettingsEXT *>(&event);
                 __android_log_print(ANDROID_LOG_INFO, "DroidDeckXR", "performance domain=%d subdomain=%d level=%d->%d",
                                     performance.domain, performance.subDomain, performance.fromLevel, performance.toLevel);
@@ -801,8 +1120,20 @@ private:
             for (int hand = 0; hand < 2; hand++) {
                 XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO}; get.action = grip_; get.subactionPath = hands_[hand];
                 XrActionStatePose pose{XR_TYPE_ACTION_STATE_POSE}; check(xrGetActionStatePose(session_, &get, &pose), "grip state");
-                handActive_[hand] = pose.isActive;
+                get.action = aim_;
+                XrActionStatePose aimPose{XR_TYPE_ACTION_STATE_POSE}; check(xrGetActionStatePose(session_, &get, &aimPose), "aim state");
                 check(xrLocateSpace(handSpaces_[hand], world_, frameState.predictedDisplayTime, &handLocations_[hand]), "hand pose");
+                check(xrLocateSpace(aimSpaces_[hand], world_, frameState.predictedDisplayTime, &aimLocations_[hand]), "aim pose");
+                const XrSpaceLocationFlags tracked = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+                if (handInteractionActive_[hand]) {
+                    const bool aimValid = aimPose.isActive && (aimLocations_[hand].locationFlags & tracked) == tracked;
+                    const bool gripValid = pose.isActive && (handLocations_[hand].locationFlags & tracked) == tracked;
+                    handActive_[hand] = gripValid || aimValid;
+                    if (!gripValid && aimValid) handLocations_[hand] = aimToSteamVrGrip(aimLocations_[hand], hand);
+                } else {
+                    handActive_[hand] = pose.isActive;
+                }
+                handBare_[hand] = handInteractionActive_[hand] && handActive_[hand];
                 get.action = trigger_;
                 XrActionStateFloat trigger{XR_TYPE_ACTION_STATE_FLOAT}; check(xrGetActionStateFloat(session_, &get, &trigger), "trigger state");
                 inputs_[hand].trigger = trigger.isActive ? trigger.currentState : 0;
@@ -825,8 +1156,38 @@ private:
                     XrActionStateBoolean value{XR_TYPE_ACTION_STATE_BOOLEAN}; check(xrGetActionStateBoolean(session_, &get, &value), "button state");
                     if (value.isActive && value.currentState) inputs_[hand].buttons |= button.second;
                 }
+                if ((!handActive_[hand] || handBare_[hand]) && handTrackers_[hand] != XR_NULL_HANDLE) {
+                    locateBareHand(hand, frameState.predictedDisplayTime, !handActive_[hand]);
+                }
+                if (handBare_[hand]) {
+                    if (inputs_[hand].trigger > 0.1f) inputs_[hand].buttons |= DROIDDECK_XR_TRIGGER_TOUCH;
+                    if (hand == 0) {
+                        timespec now{}; clock_gettime(CLOCK_MONOTONIC, &now);
+                        const int64_t nowNs = (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
+                        const bool holding = handActive_[0] && inputs_[0].trigger > 0.85f && inputs_[0].squeeze > 0.85f;
+                        if (holding) {
+                            if (!bareMenuHoldStartNs_) bareMenuHoldStartNs_ = nowNs;
+                            if (!bareMenuFired_ && nowNs - bareMenuHoldStartNs_ >= 400000000LL) {
+                                bareMenuPulseUntilNs_ = nowNs + 150000000LL;
+                                bareMenuFired_ = true;
+                            }
+                        } else {
+                            bareMenuHoldStartNs_ = 0;
+                            bareMenuFired_ = false;
+                        }
+                        if (nowNs < bareMenuPulseUntilNs_) inputs_[0].buttons |= DROIDDECK_XR_MENU_CLICK;
+                    }
+                }
             }
-        } else handActive_[0] = handActive_[1] = false;
+        } else {
+            handActive_[0] = handActive_[1] = false;
+            handBare_[0] = handBare_[1] = false;
+            inputs_[0] = {};
+            inputs_[1] = {};
+            bareMenuHoldStartNs_ = 0;
+            bareMenuPulseUntilNs_ = 0;
+            bareMenuFired_ = false;
+        }
         pollHaptics();
         XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO}; locate.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
         locate.displayTime = frameState.predictedDisplayTime; locate.space = world_;
@@ -909,7 +1270,8 @@ private:
         frames_++; if (valid) rendered_++;
         if (frames_ % 72 == 0) {
             health();
-            __android_log_print(ANDROID_LOG_INFO, "DroidDeckXR", "frames=%llu rendered=%llu head=%llu hands=%d,%d period=%lld layers=%d",
+            __android_log_print(ANDROID_LOG_INFO, "DroidDeckXR",
+                "frames=%llu rendered=%llu head=%llu hands=%d,%d period=%lld layers=%d",
                 (unsigned long long)frames_, (unsigned long long)rendered_, (unsigned long long)head_.locationFlags,
                 handActive_[0], handActive_[1], (long long)period_, visibleLayers_);
         }
@@ -940,8 +1302,10 @@ private:
             quad.pose.orientation = {layer.pose.orientation[0], layer.pose.orientation[1], layer.pose.orientation[2], layer.pose.orientation[3]};
             quad.pose.position = {layer.pose.position[0], layer.pose.position[1], layer.pose.position[2]};
             quad.size = {layer.width, layer.height};
-            layouts.push_back({XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB, nullptr, XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB});
-            quad.next = &layouts.back();
+            if (flipSurfaceLayers_) {
+                layouts.push_back({XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB, nullptr, XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB});
+                quad.next = &layouts.back();
+            }
             quads.push_back(quad);
         }
     }
@@ -949,6 +1313,23 @@ private:
     // SteamVR draws its laser from the "tip" of the Quest Touch render model the driver names
     // (resources/rendermodels/oculus_quest_plus_controller_*), placed on the raw grip pose; panels
     // use the same ray so there is one laser per controller.
+    static XrSpaceLocation aimToSteamVrGrip(const XrSpaceLocation &aim, int hand) {
+        const float q[4] = {aim.pose.orientation.x, aim.pose.orientation.y, aim.pose.orientation.z, aim.pose.orientation.w};
+        const float tx = 0.320613f, tw = 0.947210f;
+        const float g[4] = {
+            q[3] * tx + q[0] * tw,
+            q[1] * tw + q[2] * tx,
+            q[2] * tw - q[1] * tx,
+            q[3] * tw - q[0] * tx,
+        };
+        const XrVec3 tip{hand == 0 ? 0.016694f : -0.016694f, -0.02522f, 0.024687f};
+        const XrVec3 offset = rotate(g, tip);
+        XrSpaceLocation result = aim;
+        result.pose.orientation = {g[0], g[1], g[2], g[3]};
+        result.pose.position = {aim.pose.position.x - offset.x, aim.pose.position.y - offset.y, aim.pose.position.z - offset.z};
+        return result;
+    }
+
     static DroidDeckXrPose steamVrPointer(const XrSpaceLocation &grip, int hand) {
         const float q[4] = {grip.pose.orientation.x, grip.pose.orientation.y, grip.pose.orientation.z, grip.pose.orientation.w};
         const XrVec3 tip{hand == 0 ? 0.016694f : -0.016694f, -0.02522f, 0.024687f};
@@ -1005,14 +1386,14 @@ private:
             const auto &pulse = control.haptic;
             if (pulse.id == hostPulse_[hand]) continue;
             hostPulse_[hand] = pulse.id;
-            if (state_ != XR_SESSION_STATE_FOCUSED || !handActive_[hand]
+            if (state_ != XR_SESSION_STATE_FOCUSED || !handActive_[hand] || handBare_[hand]
                 || pulse.duration_ns < 1000000 || pulse.duration_ns > 1000000000
                 || !std::isfinite(pulse.amplitude) || pulse.amplitude < 0 || pulse.amplitude > 1
                 || !std::isfinite(pulse.frequency) || pulse.frequency < 0) continue;
             XrHapticActionInfo info{XR_TYPE_HAPTIC_ACTION_INFO}; info.action = vibration_; info.subactionPath = hands_[hand];
             XrHapticVibration vibration{XR_TYPE_HAPTIC_VIBRATION};
             vibration.duration = pulse.duration_ns; vibration.amplitude = pulse.amplitude; vibration.frequency = pulse.frequency;
-            check(xrApplyHapticFeedback(session_, &info, reinterpret_cast<XrHapticBaseHeader *>(&vibration)), "host haptics");
+            xrApplyHapticFeedback(session_, &info, reinterpret_cast<XrHapticBaseHeader *>(&vibration));
         }
     }
 
@@ -1038,7 +1419,12 @@ private:
         if (env_) for (int index = 0; index < DROIDDECK_XR_HOST_LAYERS; index++) destroyLayer(env_, index);
         for (auto &eye : eyes_) if (eye.swapchain) xrDestroySwapchain(eye.swapchain);
         for (auto &eye : overlayEyes_) if (eye.swapchain) xrDestroySwapchain(eye.swapchain);
+        for (auto &tracker : handTrackers_) {
+            if (tracker != XR_NULL_HANDLE && destroyHandTracker_) destroyHandTracker_(tracker);
+            tracker = XR_NULL_HANDLE;
+        }
         for (auto space : handSpaces_) if (space) xrDestroySpace(space);
+        for (auto space : aimSpaces_) if (space) xrDestroySpace(space);
         if (view_) xrDestroySpace(view_); if (world_) xrDestroySpace(world_);
         if (session_) xrDestroySession(session_);
         if (actions_) xrDestroyActionSet(actions_);
@@ -1080,5 +1466,22 @@ void android_main(android_app *app) {
         __android_log_print(ANDROID_LOG_ERROR, "DroidDeckXR", "%s", error.what());
         runtime.health(error.what());
         ANativeActivity_finish(app->activity);
+    }
+    // Drain activity lifecycle callbacks (onPause/onStop) before xrDestroyInstance so runtimes
+    // hooked into ActivityLifecycleCallbacks do not touch destroyed native state.
+    if (!app->destroyRequested) {
+        timespec start{};
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        while (!app->destroyRequested) {
+            timespec now{};
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long elapsedMs = (now.tv_sec - start.tv_sec) * 1000L + (now.tv_nsec - start.tv_nsec) / 1000000L;
+            if (elapsedMs >= 2000L) break;
+            android_poll_source *source = nullptr;
+            int events = 0;
+            if (ALooper_pollOnce(100, nullptr, &events, reinterpret_cast<void **>(&source)) >= 0 && source) {
+                source->process(app, source);
+            }
+        }
     }
 }
