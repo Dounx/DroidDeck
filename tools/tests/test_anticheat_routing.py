@@ -240,6 +240,25 @@ class AntiCheatRoutingTest(unittest.TestCase):
         self.assertLess(wrapper.index('droiddeck-fex proton "$here/proton"'), wrapper.index('dd_components "$here"'))
         self.assertIn('! dd_x86_64_proton "$d"', wrapper)
 
+    def test_direct_x86_64_proton_exports_installed_anti_cheat_runtimes(self):
+        tool = self.tool("DroidDeck-Proton-11.0-1-x86_64")
+        eac = self.runtime("Proton EasyAntiCheat Runtime", "easyanticheat_x64.so")
+        be = self.runtime("Proton BattlEye Runtime", "beclient_x64.so")
+        wrapper = tool / "droiddeck-proton-wrap"
+        wrapper.write_text(
+            COMPAT["extra_wrapper_sh"]("proton").replace("/usr/local/bin/droiddeck-fex", str(self.fex))
+        )
+        wrapper.chmod(0o755)
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.root), "DD_RECORD": str(self.record),
+               "STEAM_COMPAT_INSTALL_PATH": str(self.game), "STEAM_COMPAT_CLIENT_INSTALL_PATH": str(self.steam),
+               "STEAM_COMPAT_DATA_PATH": str(self.root / "compatdata" / "438100")}
+        result = subprocess.run([str(wrapper), "waitforexitandrun", str(self.game / "game.exe")],
+                                env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        routed = json.loads(self.record.read_text())
+        self.assertEqual(routed["eac"], str(eac))
+        self.assertEqual(routed["be"], str(be))
+
 
 if __name__ == "__main__":
     unittest.main()
