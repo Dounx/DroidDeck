@@ -4,9 +4,12 @@ import android.app.NativeActivity
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
 import android.view.Surface
 import android.widget.Toast
 import com.droiddeck.launcher.gpu.SteamVr
+import com.droiddeck.launcher.input.GuestKeys
+import com.droiddeck.launcher.input.PadBridge
 import com.droiddeck.launcher.session.SessionService
 import com.droiddeck.launcher.session.SessionState
 import com.droiddeck.launcher.session.xr.XrLayerSource
@@ -19,6 +22,7 @@ class QuestXrActivity : NativeActivity(), XrLayerSource {
     @Volatile private var closing = false
     @Volatile private var steamVrStatus = SteamVr.Status.UNAVAILABLE
     private var sessionId: String? = null
+    private val heldGuestKeys = linkedSetOf<Int>()
     override fun onCreate(savedInstanceState: Bundle?) {
         // NativeActivity opens the library itself, but the layer host's JNI methods resolve only
         // through a System.loadLibrary.
@@ -128,7 +132,34 @@ class QuestXrActivity : NativeActivity(), XrLayerSource {
     private external fun nativeDestroyLayer(id: Int)
     private external fun nativeSetOrbImage(image: android.graphics.Bitmap)
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val normalized = GuestKeys.normalizeKeyboardEscape(event)
+        if (shouldForwardKeyboardEvent(event, normalized, CompositorHost.isStarted)) {
+            if (normalized.action == KeyEvent.ACTION_DOWN && normalized.repeatCount > 0) return true
+            if (GuestKeys.send(normalized) { code, down ->
+                    if (down) heldGuestKeys.add(code) else heldGuestKeys.remove(code)
+                    WaylandCompositor.nativeSendKey(code, if (down) 1 else 0)
+                }) return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun releaseHeldGuestKeys() {
+        if (heldGuestKeys.isEmpty()) return
+        val keys = heldGuestKeys.toList()
+        heldGuestKeys.clear()
+        if (CompositorHost.isStarted) {
+            for (code in keys) WaylandCompositor.nativeSendKey(code, 0)
+        }
+    }
+
+    override fun onPause() {
+        releaseHeldGuestKeys()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        releaseHeldGuestKeys()
         closing = true
         XrPanels.detach()
         SessionService.setXrActivityVisible(this, false)
@@ -141,6 +172,24 @@ class QuestXrActivity : NativeActivity(), XrLayerSource {
     }
 
     companion object {
+        internal fun shouldForwardKeyboardEvent(
+            event: KeyEvent,
+            normalized: KeyEvent,
+            compositorStarted: Boolean,
+            controllerEvent: Boolean = PadBridge.isControllerKeyEvent(normalized),
+        ): Boolean {
+            if (!compositorStarted || controllerEvent) return false
+            val systemKey = normalized.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+                normalized.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+                normalized.keyCode == KeyEvent.KEYCODE_VOLUME_MUTE ||
+                normalized.keyCode == KeyEvent.KEYCODE_POWER ||
+                normalized.keyCode == KeyEvent.KEYCODE_HOME
+            if (systemKey) return false
+            val keyboardKey = normalized.keyCode != KeyEvent.KEYCODE_BACK ||
+                GuestKeys.isKeyboardEscape(event.keyCode, event.scanCode)
+            return keyboardKey
+        }
+
         private val steamVrLock = Any()
         private var steamVrOwner: QuestXrActivity? = null
     }
