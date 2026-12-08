@@ -96,12 +96,7 @@ open class GuestWorker : Service() {
             // Out of the way first, so that placing one fd cannot overwrite another not yet placed.
             val above = maxOf(MOVED_FDS, top + 1, binderTop + 1)
             val moved = fds.map { pfd -> pfd?.let { Os.fcntlInt(it.fileDescriptor, OsConstants.F_DUPFD, above) } }
-            moved.forEachIndexed { i, fd ->
-                if (fd == null || i >= targets.size) return@forEachIndexed
-                val source = ParcelFileDescriptor.adoptFd(fd).also { kept.add(it) }.fileDescriptor
-                Os.dup2(source, targets[i])
-                Os.fcntlInt(source, OsConstants.F_SETFD, OsConstants.FD_CLOEXEC)
-            }
+            val sources = moved.map { fd -> fd?.let { ParcelFileDescriptor.adoptFd(it).also { p -> kept.add(p) }.fileDescriptor } }
             // A session of its own: in zygote's process group, a program signalling its group
             // (kill(0, sig)) would reach every process of the app.
             runCatching { Os.setsid() }
@@ -116,13 +111,19 @@ open class GuestWorker : Service() {
             // This thread blocks SIGQUIT, SIGUSR1 and SIGPIPE (Android's runtime), and an exec keeps
             // that: the program's hook sets DDH_SIGMASK instead (none blocked, unless the request says).
             val mask = if (env.any { it.startsWith("DDH_SIGMASK=") }) emptyList() else listOf("DDH_SIGMASK=0")
+            val execArgv = argv.map(fill).toTypedArray()
+            val execEnv = env.filterNot { it.startsWith("DDH_WORKER_PID=") }.map(fill).toTypedArray() + mask +
+                "DDH_WORKER_PID=${Process.myPid()}"
             // Android raised this thread to THREAD_PRIORITY_TOP_APP_BOOST (a service the top app binds with
             // BIND_IMPORTANT is scheduled as the top app); the program and its threads would keep it and
             // run ahead of the game. They get the asker's priority instead, as a forked child would.
             runCatching { Process.setThreadPriority(nice) }
-            Os.execve(argv[0], argv.map(fill).toTypedArray(),
-                env.filterNot { it.startsWith("DDH_WORKER_PID=") }.map(fill).toTypedArray() + mask +
-                    "DDH_WORKER_PID=${Process.myPid()}")
+            sources.forEachIndexed { i, source ->
+                if (source == null || i >= targets.size) return@forEachIndexed
+                Os.dup2(source, targets[i])
+                Os.fcntlInt(source, OsConstants.F_SETFD, OsConstants.FD_CLOEXEC)
+            }
+            Os.execve(execArgv[0], execArgv, execEnv)
         } catch (e: ErrnoException) {
             Log.e(TAG, "could not exec ${argv.firstOrNull()}", e)
         }
@@ -873,8 +874,7 @@ object GuestWorkers {
             var programFds = fds.filterIndexed { i, _ -> i != tableIndex }
             var targets = numbers
             if (table != null && slot >= 0) {
-                // The program reports its own exit status into the table (hook/handoff.c)
-                val tableFd = (numbers.maxOrNull() ?: 2) + 1
+                val tableFd = tableFdFor(numbers)
                 programFds = programFds + table
                 targets = numbers + tableFd
                 env["DDH_TABLE"] = "$tableFd:$slot:$parent:${request.optInt("child", -1)}"
@@ -981,6 +981,12 @@ object GuestWorkers {
             }
         }
     }
+
+    // Keep the table fd above low Android runtime fds (such as /dev/binder on fd 5) so dup2
+    // does not overwrite an active binder fd before execve runs.
+    internal const val TABLE_FD_FLOOR = 800
+
+    internal fun tableFdFor(numbers: IntArray): Int = maxOf((numbers.maxOrNull() ?: 2) + 1, TABLE_FD_FLOOR)
 
     // Layout of the hook's table (tools/nativeguest/hook/handoff.c): a 64-byte header, then 64-byte
     // entries of int32 child, real, parent, state, ..., and at 32 the app's report: int32 status, child.
