@@ -61,8 +61,8 @@ internal class XrGesture {
     }
 
     companion object {
-        const val ARM_METRES = 0.09f
-        const val CANCEL_METRES = 0.14f
-        const val HOLD_MS = 1500L
+        const val ARM_METRES = 0.065f
+        const val CANCEL_METRES = 0.13f
+        const val HOLD_MS = 2500L
     }
 }

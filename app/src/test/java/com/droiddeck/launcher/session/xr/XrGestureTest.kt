@@ -50,4 +50,15 @@ class XrGestureTest {
         assertFalse(gesture.update(hand(-0.03f), hand(0.03f, active = false), XrGesture.HOLD_MS))
         assertEquals(XrGesture.Phase.IDLE, gesture.phase)
     }
+
+    @Test
+    fun handsNearEachOtherWithoutTouchingDoNotArmOrFireEarly() {
+        val gesture = XrGesture()
+        assertFalse(gesture.update(hand(-0.045f), hand(0.045f), 0))
+        assertEquals(XrGesture.Phase.IDLE, gesture.phase)
+        assertFalse(gesture.update(hand(-0.03f), hand(0.03f), 100))
+        assertEquals(XrGesture.Phase.ARMING, gesture.phase)
+        assertFalse(gesture.update(hand(-0.03f), hand(0.03f), 2_000))
+        assertEquals(XrGesture.Phase.ARMING, gesture.phase)
+    }
 }
