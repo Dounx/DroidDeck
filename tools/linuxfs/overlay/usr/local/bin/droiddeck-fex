@@ -664,6 +664,31 @@ def data_dir(env):
     return DATA_DIR
 
 
+def kernel_path(path, env):
+    if not env.get("DDNATV_ROOT") or not path or not os.path.isabs(path):
+        return path
+    tail = []
+    cur = os.path.normpath(path)
+    while cur and cur != "/":
+        try:
+            fd = os.open(cur, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError:
+            parent, name = os.path.split(cur)
+            if parent == cur:
+                return path
+            tail.append(name)
+            cur = parent
+            continue
+        try:
+            real = os.readlink("/proc/self/fd/%d" % fd)
+        except OSError:
+            return path
+        finally:
+            os.close(fd)
+        return os.path.join(real, *reversed(tail)) if tail else real
+    return path
+
+
 def guest_environment(fex, env, keep_compat=False):
     result = dict(env)
     data = data_dir(env)
@@ -672,10 +697,15 @@ def guest_environment(fex, env, keep_compat=False):
     result["FEX_APP_CONFIG_LOCATION"] = CONFIG_DIR + "/"
     result["FEX_APP_DATA_LOCATION"] = data + "/"
     result["FEX_APP_CACHE_LOCATION"] = CACHE_DIR + "/"
-    if result.get("STEAM_COMPAT_DATA_PATH") and not keep_compat:
-        short = data if data != DATA_DIR else "/tmp/fex"
-        os.makedirs(short, exist_ok=True)
-        result["STEAM_COMPAT_DATA_PATH"] = short
+    if result.get("STEAM_COMPAT_DATA_PATH"):
+        if keep_compat:
+            # Wine reads dosdevices/* relative to WINEPREFIX; keep it in the kernel form
+            # that getcwd() and /proc/self/maps report so EAC's catalog matches the game exe.
+            result["STEAM_COMPAT_DATA_PATH"] = kernel_path(result["STEAM_COMPAT_DATA_PATH"], env)
+        else:
+            short = data if data != DATA_DIR else "/tmp/fex"
+            os.makedirs(short, exist_ok=True)
+            result["STEAM_COMPAT_DATA_PATH"] = short
     result.setdefault("FEX_SILENTLOG", "0")
     result.setdefault("FEX_OUTPUTLOG", "stderr")
     result.pop("GLIBC_TUNABLES", None)

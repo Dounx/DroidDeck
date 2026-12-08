@@ -1258,6 +1258,24 @@ class LaunchTest(FexTestCase):
         self.assertNotEqual(FEX["guest_environment"]({"portable": True}, env)["STEAM_COMPAT_DATA_PATH"], prefix)
         self.assertEqual(FEX["main"](["proton", str(proton)]), 2)
 
+    def test_proton_action_resolves_compatdata_to_kernel_path_under_nativeguest(self):
+        compat = self.tmp / "compatdata"
+        compat.mkdir(parents=True)
+        existing = compat / "438100"
+        existing.mkdir()
+        real_root = "/data/data/com.droiddeck.launcher/files/linuxfs"
+        env = {"DDNATV_ROOT": real_root, "STEAM_COMPAT_DATA_PATH": str(existing)}
+        with mock.patch("os.readlink", return_value=real_root + "/root/.local/share/Steam/steamapps/compatdata/438100"):
+            guest = FEX["guest_environment"]({"portable": True}, env, keep_compat=True)
+        self.assertEqual(guest["STEAM_COMPAT_DATA_PATH"],
+                         real_root + "/root/.local/share/Steam/steamapps/compatdata/438100")
+        pending = compat / "999999"
+        env_pending = {"DDNATV_ROOT": real_root, "STEAM_COMPAT_DATA_PATH": str(pending)}
+        with mock.patch("os.readlink", return_value=real_root + "/root/.local/share/Steam/steamapps/compatdata"):
+            guest_pending = FEX["guest_environment"]({"portable": True}, env_pending, keep_compat=True)
+        self.assertEqual(guest_pending["STEAM_COMPAT_DATA_PATH"],
+                         real_root + "/root/.local/share/Steam/steamapps/compatdata/999999")
+
     def test_native_programs_run_directly(self):
         program = self.write(self.tmp / "native", elf(183), 0o755)
         with mock.patch("os.execvpe") as native, mock.patch("os.execve") as emulated:
