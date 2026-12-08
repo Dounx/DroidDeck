@@ -273,9 +273,14 @@ static int copy_of_memfd(int src, int flags) {
     if (st.st_mode & 0111) copy = call_orig_syscall(SYS_memfd_create, (unsigned long)name, mfd_flags | MFD_EXEC, 0, 0, 0, 0);
     if (copy < 0) copy = call_orig_syscall(SYS_memfd_create, (unsigned long)name, mfd_flags, 0, 0, 0, 0);
     if (copy < 0) return -1;
-    int ok = copy_memfd_contents(src, (int)copy, st.st_size) == 0 &&
+    struct stat copy_st;
+    // Android 16 SELinux denies fchmod on memfds even when the mode already matches.
+    int mode_ok = (call_orig_syscall(SYS_fstat, (unsigned long)copy, (unsigned long)&copy_st, 0, 0, 0, 0) == 0 &&
+        (copy_st.st_mode & 07777) == (st.st_mode & 07777)) ||
+        call_orig_syscall(SYS_fchmod, (unsigned long)copy, st.st_mode & 07777, 0, 0, 0, 0) == 0;
+    int ok = mode_ok &&
+        copy_memfd_contents(src, (int)copy, st.st_size) == 0 &&
         call_orig_syscall(SYS_lseek, (unsigned long)copy, 0, SEEK_SET, 0, 0, 0) == 0 &&
-        call_orig_syscall(SYS_fchmod, (unsigned long)copy, st.st_mode & 07777, 0, 0, 0, 0) == 0 &&
         call_orig_syscall(SYS_fcntl, (unsigned long)copy, F_ADD_SEALS, (unsigned long)(seals | F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK), 0, 0, 0) == 0;
     if (!ok) {
         call_orig_syscall(SYS_close, (unsigned long)copy, 0, 0, 0, 0, 0);

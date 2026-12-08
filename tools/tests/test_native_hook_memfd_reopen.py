@@ -14,11 +14,15 @@ PROBE = r"""
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -133,6 +137,37 @@ int main(int argc, char **argv) {
     int refused_errno = errno;
     printf("unreadable-how\t%d\t%d\n", refused, refused_errno);
   }
+  int mfd_nomod = memfd_create("probe-fchmod-denied", MFD_ALLOW_SEALING);
+  if (write(mfd_nomod, data, SIZE) != SIZE) return 7;
+  fcntl(mfd_nomod, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW);
+  fflush(stdout);
+  pid_t sc = fork();
+  if (sc < 0) return 8;
+  if (sc == 0) {
+    struct sock_filter filter[] = {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (unsigned)offsetof(struct seccomp_data, nr)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_openat, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fchmod, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = { (unsigned short)(sizeof(filter) / sizeof(filter[0])), filter };
+    void *libc = dlopen("libc.so.6", RTLD_LAZY | RTLD_NOLOAD);
+    int (*real_prctl)(int, unsigned long, unsigned long, unsigned long, unsigned long) = libc ? dlsym(libc, "prctl") : NULL;
+    if (!real_prctl) real_prctl = (int (*)(int, unsigned long, unsigned long, unsigned long, unsigned long))prctl;
+    if (real_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+        real_prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, (unsigned long)&prog, 0, 0) != 0) {
+      printf("fchmod-denied\tskip\t%d\n", errno);
+      fflush(stdout);
+      _exit(0);
+    }
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", mfd_nomod);
+    report("fchmod-denied", open(path, O_RDONLY | O_CLOEXEC), mfd_nomod);
+    fflush(stdout);
+    _exit(0);
+  }
+  waitpid(sc, NULL, 0);
   return 0;
 }
 """
@@ -223,6 +258,20 @@ class NativeHookMemfdReopenTest(unittest.TestCase):
     def test_a_memfd_the_kernel_reopens_is_the_same_file(self):
         self.assertEqual(["1"], self.hooked["readable-memfd"])
         self.assertEqual(["1"], self.bare["readable-memfd"])
+
+    def test_a_refused_reopen_succeeds_when_fchmod_is_denied_and_mode_matches(self):
+        if self.hooked["fchmod-denied"][0] == "skip":
+            self.skipTest("seccomp filter unavailable in runner")
+        self.assertEqual(["err", str(errno.EACCES)], self.bare["fchmod-denied"])
+        status, total, seals, name, cloexec, offset, _mode, unwritable, fixed = self.hooked["fchmod-denied"]
+        self.assertEqual("ok", status)
+        self.assertEqual(self.hooked["want"][0], total)
+        self.assertEqual(str(0x2 | 0x4 | 0x8), seals)
+        self.assertEqual("/memfd:probe-fchmod-denied", name)
+        self.assertEqual("1", cloexec)
+        self.assertEqual("100003", offset)
+        self.assertEqual("1", unwritable)
+        self.assertEqual("1", fixed)
 
 
 if __name__ == "__main__":
