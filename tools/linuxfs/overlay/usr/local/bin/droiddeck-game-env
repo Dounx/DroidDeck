@@ -1727,6 +1727,51 @@ def exec_proton(command, env):
     os.execvpe(command[0], command, env)
 
 
+KGSL_GPU_MODEL_PATH = Path("/sys/class/kgsl/kgsl-3d0/gpu_model")
+
+
+def apply_adreno840_steamvr_defaults(env, config, app_id, launch_config_valid=True,
+                                     gpu_model=None, steamvr_active=None):
+    # Adreno 840 hits GPU page faults with TU_DEBUG=sysmem while vrcompositor runs without it, and
+    # Turnip's DRM WSI fails DMA_BUF_IOCTL_IMPORT_SYNC_FILE with EINVAL on VR desktop mirror swapchains.
+    if not app_id:
+        return []
+    if steamvr_active is None:
+        steamvr_active = os.path.exists(
+            os.path.join(env.get("XDG_RUNTIME_DIR") or "/tmp", "droiddeck-steamvr", "active")
+        )
+    if not steamvr_active:
+        return []
+    if gpu_model is None:
+        try:
+            gpu_model = KGSL_GPU_MODEL_PATH.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            gpu_model = ""
+    if not gpu_model.startswith("Adreno840"):
+        return []
+    game_cfg = (
+        config["games"].get(app_id, {})
+        if launch_config_valid and isinstance(config.get("games"), dict)
+        and isinstance(config["games"].get(app_id), dict)
+        else {}
+    )
+    notes = []
+    if "TU_DEBUG" not in game_cfg:
+        kept = [flag for flag in re.split(r"[\s,]+", env.get("TU_DEBUG", "")) if flag and flag != "sysmem"]
+        if kept:
+            env["TU_DEBUG"] = ",".join(kept)
+        else:
+            env.pop("TU_DEBUG", None)
+        notes.append("Adreno 840 SteamVR: TU_DEBUG=%s" % env.get("TU_DEBUG", ""))
+    if "MESA_VK_WSI_DEBUG" not in game_cfg:
+        wsi_flags = [flag for flag in re.split(r"[\s,]+", env.get("MESA_VK_WSI_DEBUG", "")) if flag]
+        if "sw" not in wsi_flags:
+            wsi_flags.append("sw")
+        env["MESA_VK_WSI_DEBUG"] = ",".join(wsi_flags)
+        notes.append("Adreno 840 SteamVR: MESA_VK_WSI_DEBUG=%s" % env["MESA_VK_WSI_DEBUG"])
+    return notes
+
+
 def main():
     command = sys.argv[1:]
     if not command:
@@ -1866,6 +1911,8 @@ def main():
     env = directaudio_settings(env)
     note = render_path_defaults(command, env) if app_id else None
     if note:
+        print("droiddeck-game-env: " + note, file=sys.stderr)
+    for note in apply_adreno840_steamvr_defaults(env, config, app_id, launch_config_valid):
         print("droiddeck-game-env: " + note, file=sys.stderr)
     note = bridge_feature_level(env)
     if note:

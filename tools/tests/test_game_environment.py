@@ -4264,3 +4264,49 @@ class ForceSsbsTest(unittest.TestCase):
                 self.assertEqual(MODULE["force_ssbs"]([str(x86 / "proton")], on), on)
             finally:
                 g["SSBS_LIB"] = old
+
+
+class Adreno840SteamVrDefaultsTest(unittest.TestCase):
+    def test_strips_sysmem_and_enables_sw_wsi_on_adreno840_steamvr(self):
+        env = {"TU_DEBUG": "sysmem,noconform", "MESA_VK_WSI_DEBUG": ""}
+        notes = MODULE["apply_adreno840_steamvr_defaults"](
+            env, {"games": {}}, "620980", True, gpu_model="Adreno840v2", steamvr_active=True
+        )
+        self.assertEqual(env["TU_DEBUG"], "noconform")
+        self.assertEqual(env["MESA_VK_WSI_DEBUG"], "sw")
+        self.assertEqual(len(notes), 2)
+
+        only_sysmem = {"TU_DEBUG": "sysmem"}
+        MODULE["apply_adreno840_steamvr_defaults"](
+            only_sysmem, {"games": {}}, "620980", True, gpu_model="Adreno840", steamvr_active=True
+        )
+        self.assertNotIn("TU_DEBUG", only_sysmem)
+        self.assertEqual(only_sysmem["MESA_VK_WSI_DEBUG"], "sw")
+
+    def test_respects_per_game_overrides_and_skips_other_gpus_or_non_vr(self):
+        env = {"TU_DEBUG": "sysmem", "MESA_VK_WSI_DEBUG": "force_bgra8_unorm_first"}
+        cfg = {"games": {"620980": {"TU_DEBUG": "sysmem", "MESA_VK_WSI_DEBUG": "force_bgra8_unorm_first"}}}
+        notes = MODULE["apply_adreno840_steamvr_defaults"](
+            env, cfg, "620980", True, gpu_model="Adreno840v2", steamvr_active=True
+        )
+        self.assertEqual(notes, [])
+        self.assertEqual(env["TU_DEBUG"], "sysmem")
+        self.assertEqual(env["MESA_VK_WSI_DEBUG"], "force_bgra8_unorm_first")
+
+        non_vr = {"TU_DEBUG": "sysmem"}
+        self.assertEqual(
+            MODULE["apply_adreno840_steamvr_defaults"](
+                non_vr, {"games": {}}, "620980", True, gpu_model="Adreno840v2", steamvr_active=False
+            ),
+            [],
+        )
+        self.assertEqual(non_vr["TU_DEBUG"], "sysmem")
+
+        other_gpu = {"TU_DEBUG": "sysmem"}
+        self.assertEqual(
+            MODULE["apply_adreno840_steamvr_defaults"](
+                other_gpu, {"games": {}}, "620980", True, gpu_model="Adreno750", steamvr_active=True
+            ),
+            [],
+        )
+        self.assertEqual(other_gpu["TU_DEBUG"], "sysmem")
