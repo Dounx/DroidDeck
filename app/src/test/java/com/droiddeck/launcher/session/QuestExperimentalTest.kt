@@ -76,6 +76,22 @@ class QuestExperimentalTest {
         assertFalse(QuestExperimental.supported("Pixel 7", "panther", "Google"))
     }
 
+    @Test fun picoSpaceProUsesImmersiveSteamVrWithoutQuestDriverOverrides() {
+        ShadowBuild.setManufacturer("Pico")
+        ShadowBuild.setModel("B3110")
+        ShadowBuild.setDevice("swan")
+        assertFalse(QuestExperimental.isSupported())
+        assertTrue(QuestExperimental.isImmersiveSupported())
+        assertTrue(QuestExperimental.immersiveSupported("B3110", "swan", "Pico"))
+        assertFalse(QuestExperimental.immersiveSupported("B3110", "swan", "Other"))
+        assertNull(QuestExperimental.defaultAndroidDriver())
+        QuestExperimental.initialize(context)
+        assertEquals(SessionPrefs.GPU_DRIVERS_AUTO, SessionPrefs.gpuDriverMode(context))
+        assertEquals("", SessionPrefs.androidDriver(context))
+        assertFalse(SessionPrefs.hdr(context, "steam"))
+        assertFalse(QuestExperimental.applyAutoDrivers(context))
+    }
+
     @Test fun autoUsesTheQuestPairWithoutChangingOtherSettings() {
         for (model in listOf("Quest 3", "Quest 3S", "Quest 2")) {
             ShadowBuild.setModel(model)

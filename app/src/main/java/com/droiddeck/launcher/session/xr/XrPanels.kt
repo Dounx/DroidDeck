@@ -121,7 +121,7 @@ internal object XrPanels {
     private val pcKeyboard = mutableStateOf(false)
 
     fun gateOpen(model: String, device: String, manufacturer: String, immersive: Boolean) =
-        immersive && QuestExperimental.supported(model, device, manufacturer)
+        immersive && QuestExperimental.immersiveSupported(model, device, manufacturer)
 
     fun setMenuHost(menu: XrMenuHost?) {
         menuHost = menu?.let { WeakReference(it) }
@@ -134,7 +134,7 @@ internal object XrPanels {
 
     /** Main thread: the immersive view handed over its buffers. */
     fun attach(layers: XrLayerSource, state: ByteBuffer, control: ByteBuffer) {
-        if (!QuestExperimental.isSupported()) return
+        if (!QuestExperimental.isImmersiveSupported()) return
         synchronized(lock) {
             source = layers
             host = XrHost(state, control)

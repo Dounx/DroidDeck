@@ -15,7 +15,7 @@ object QuestSteamVrLaunch {
     fun publish(context: Context) {
         val dir = File(context.filesDir, DIR)
         val marker = File(dir, MARKER)
-        if (!QuestExperimental.isSupported()) {
+        if (!QuestExperimental.isImmersiveSupported()) {
             marker.delete()
             return
         }
@@ -31,5 +31,5 @@ object QuestSteamVrLaunch {
     }
 
     fun takeRequest(context: Context): Boolean =
-        QuestExperimental.isSupported() && File(context.filesDir, "$DIR/$REQUEST").delete()
+        QuestExperimental.isImmersiveSupported() && File(context.filesDir, "$DIR/$REQUEST").delete()
 }

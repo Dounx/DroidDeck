@@ -21,7 +21,16 @@ object QuestExperimental {
             ((manufacturer.equals("Oculus", ignoreCase = true) || manufacturer.equals("Meta", ignoreCase = true)) &&
                 (device == "eureka" || device == "panther"))
 
+    internal fun picoSpacePro(model: String, device: String, manufacturer: String): Boolean =
+        manufacturer.equals("Pico", ignoreCase = true) &&
+            (device.equals("swan", ignoreCase = true) || model.equals("B3110", ignoreCase = true))
+
+    internal fun immersiveSupported(model: String, device: String, manufacturer: String): Boolean =
+        supported(model, device, manufacturer) || picoSpacePro(model, device, manufacturer)
+
     fun isSupported(): Boolean = supported(Build.MODEL, Build.DEVICE, Build.MANUFACTURER)
+    fun isPicoSpacePro(): Boolean = picoSpacePro(Build.MODEL, Build.DEVICE, Build.MANUFACTURER)
+    fun isImmersiveSupported(): Boolean = immersiveSupported(Build.MODEL, Build.DEVICE, Build.MANUFACTURER)
     fun isQuest2(): Boolean = quest2(Build.MODEL, Build.DEVICE, Build.MANUFACTURER)
 
     fun defaultAndroidDriver(): String? = when {

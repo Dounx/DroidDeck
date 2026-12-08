@@ -37,6 +37,8 @@ class XrPanelsGateTest {
     fun onlyAQuestInTheImmersiveViewOpensTheGate() {
         assertTrue(XrPanels.gateOpen("Quest 3", "eureka", "Oculus", immersive = true))
         assertTrue(XrPanels.gateOpen("Quest 3S", "panther", "Oculus", immersive = true))
+        assertTrue(XrPanels.gateOpen("B3110", "swan", "Pico", immersive = true))
+        assertFalse(XrPanels.gateOpen("B3110", "swan", "Pico", immersive = false))
         assertFalse(XrPanels.gateOpen("Quest 3", "eureka", "Oculus", immersive = false))
         assertFalse(XrPanels.gateOpen("BKQ_N49", "BKQ", "HONOR", immersive = true))
         assertFalse(XrPanels.gateOpen("Pixel 9", "tokay", "Google", immersive = true))

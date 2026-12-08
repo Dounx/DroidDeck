@@ -1680,7 +1680,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
                 com.droiddeck.launcher.glasses.GlassesMenuMirror.recenter()
             },
             steamVr = steamVrStatus,
-            immersiveSteamVr = com.droiddeck.launcher.session.QuestExperimental.isSupported(),
+            immersiveSteamVr = com.droiddeck.launcher.session.QuestExperimental.isImmersiveSupported(),
             onSteamVr = { action -> steamVrAction(action) },
             textureAnisotropy = if (drawerGameProfileId == null) textureAnisotropy else drawerTextureAnisotropy,
             textureLodBias = if (drawerGameProfileId == null) textureLodBias else drawerTextureLodBias,
@@ -6679,7 +6679,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
         if (CompositorHost.isStarted) applyFrameGen(force = true)
         applyFollowOrientation(resources.configuration)
         uiHandler.removeCallbacks(questSteamVrRequest)
-        if (com.droiddeck.launcher.session.QuestExperimental.isSupported()) uiHandler.post(questSteamVrRequest)
+        if (com.droiddeck.launcher.session.QuestExperimental.isImmersiveSupported()) uiHandler.post(questSteamVrRequest)
         if (runtimeRemovalBlocked) return
         sessionFullscreenMode = SessionPrefs.sessionFullscreenMode(this)
         if (!pipUi && !isInPictureInPictureMode) applySessionFullscreen()
@@ -6812,7 +6812,12 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
     }
 
     private fun steamVrAction(action: String) {
-        if (action == "start" && com.droiddeck.launcher.session.QuestExperimental.isSupported()) {
+        if (action == "start" && com.droiddeck.launcher.session.QuestExperimental.isImmersiveSupported()) {
+            if (com.droiddeck.launcher.session.QuestExperimental.isPicoSpacePro() &&
+                checkSelfPermission(PICO_HAND_TRACKING) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(PICO_HAND_TRACKING), REQUEST_PICO_HAND_TRACKING)
+                return
+            }
             startActivity(android.content.Intent(this, QuestXrActivity::class.java))
             return
         }
@@ -7566,6 +7571,12 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_PICO_HAND_TRACKING) {
+            if (SessionState.running && SessionState.mode == SessionService.MODE_STEAM) {
+                startActivity(android.content.Intent(this, QuestXrActivity::class.java))
+            }
+            return
+        }
         if (requestCode != REQUEST_BLUETOOTH || grantResults.firstOrNull() != android.content.pm.PackageManager.PERMISSION_GRANTED) return
         steamController?.stop()
         steamController = SteamControllerBle(this, inputRouter).also { it.start() }
@@ -7575,6 +7586,8 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
         const val EXTRA_RETURN_HOME = "returnHome"
         private const val BLUETOOTH_CONNECT = "android.permission.BLUETOOTH_CONNECT"
         private const val REQUEST_BLUETOOTH = 31
+        private const val PICO_HAND_TRACKING = "com.picovr.permission.HAND_TRACKING"
+        private const val REQUEST_PICO_HAND_TRACKING = 32
         private const val VR_OUTPUT_HEIGHT = 1080
         const val EXTRA_LINK_TASK = "linkTask"
         const val EXTRA_STEAMVR = "steamVr"
